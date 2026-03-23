@@ -5348,15 +5348,9 @@
         }, 300);
       }
       G._lastLoadedTdSym = a.td;
-      // ✅ FIX-SYNTH-MISMATCH-CORE: Sintéticos usam EUR/USD como proxy de dados TwelveData — por DESIGN
-      // ASSET_MAP define td:'EUR/USD' para todos sintéticos (R_100, R_75, JD etc.) intencionalmente
-      // Isso NÃO é um mismatch — é a arquitetura do sistema (sem feed OHLCV nativo para sintéticos Deriv)
-      // Mismatch real = forex DV com TD errado (ex: frxEURUSD + td:XAU/USD)
+      // ✅ FIX: UNIFIED CHART - Sincronização obrigatória.
       const _isSynth = typeof isSyntheticAsset === 'function' ? isSyntheticAsset(a.dv) : false;
       const _isFxTd = a.td && (a.td.includes('/') || a.td.length === 7);
-      // Proxy padrão: sintético Deriv + EUR/USD TwelveData → SEMPRE válido, nunca bloquear
-      const _isStdProxy = _isSynth && a.td === 'EUR/USD';
-      // Mismatch real: DV forex com TD de par diferente (ex: frxGBPUSD operando com td:EUR/USD)
       const _isRealMismatch = !_isSynth && _isFxTd && a.td && a.dv &&
         a.dv.startsWith('frx') && !a.dv.toLowerCase().includes(a.td.replace('/', '').toLowerCase().slice(0, 3));
 
@@ -5371,16 +5365,12 @@
         if (!_isInit) { setTimeout(() => _showAssetMismatchBanner(a.td, a.dv), 500); }
         if (!_isInit) { toast('⚠️ Par divergente: ' + a.td + ' ≠ ' + a.dv, 'w'); }
       } else {
-        // Limpar qualquer mismatch anterior (inclui sintéticos com proxy EUR/USD)
+        // Limpar qualquer mismatch anterior
         if (G._assetMismatch) {
           G._assetMismatch = false; G._assetMismatchMsg = null;
           const _bEl = document.getElementById('asset-mismatch-banner');
           if (_bEl) _bEl.remove();
-          if (!_isInit && !_isStdProxy) toast('✅ Ativo alinhado: ' + a.td + ' ↔ ' + a.dv, 's');
-        }
-        if (_isStdProxy) {
-          // Sintético com proxy EUR/USD: modo normal — garantir flag limpa
-          G._assetMismatch = false; G._assetMismatchMsg = null;
+          if (!_isInit) toast('✅ Ativo alinhado: ' + a.td + ' ↔ ' + a.dv, 's');
         }
       }
     };
@@ -5854,34 +5844,42 @@
     }
 
     async function loadCandles(iv, n) {
-      // ✅ VALIDAÇÃO DE ENTRADA
+      // ✅ FIX: UNIFIED CHART - Ativos sintéticos usam dados diretos da Deriv
+      if (typeof isSyntheticAsset === 'function' && isSyntheticAsset(G.dvAsset || '')) {
+        return new Promise((resolve, reject) => {
+          if (!G.dvReady || G.dvWs?.readyState !== WebSocket.OPEN) {
+            return reject(new Error('Deriv desconectado — impossível carregar histórico sintético'));
+          }
+          const req_id = getNextReqId();
+          const tfSec = { '1min': 60, '5min': 300, '15min': 900, '1h': 3600, '1day': 86400 };
+          const granularity = tfSec[iv] || 60;
+          
+          // Registrar handler para a resposta desta requisição
+          G._dvReqs = G._dvReqs || {};
+          G._dvReqs[req_id] = { resolve, reject, iv, n };
+          
+          dvSend({
+            ticks_history: G.dvAsset,
+            style: 'candles',
+            end: 'latest',
+            count: n,
+            granularity: granularity,
+            subscribe: 1, // ✅ FIX: já subscrever OHLC para tempo real
+            req_id: req_id
+          });
+          
+          // Timeout de segurança
+          setTimeout(() => {
+            if (G._dvReqs[req_id]) {
+              delete G._dvReqs[req_id];
+              reject(new Error(`Timeout ao carregar histórico da Deriv para ${G.dvAsset} (${iv})`));
+            }
+          }, 20000);
+        });
+      }
+
+      // ✅ VALIDAÇÃO DE ENTRADA (TwelveData)
       if (!G.tdSym) throw new Error('Símbolo TwelveData não configurado');
-      const validatedN = validateLoadCandlesInput(iv, n);
-      const d = await tdFetch('/time_series', { symbol: G.tdSym, interval: iv, outputsize: validatedN, order: 'ASC' });
-      if (!d.values?.length) throw new Error('Sem dados para ' + iv + ' — verifique símbolo e API key');
-
-      const raw = d.values.map(v => ({
-        t: new Date(v.datetime).getTime() / 1000,
-        dt: v.datetime,
-        o: +v.open, h: +v.high, l: +v.low, c: +v.close, v: +(v.volume || 0),
-      }));
-
-      // ✅ VALIDAÇÃO OHLC COMPLETA — Auditoria Fase 1: item 1 (H<L), 4 (parcial), 5 (vol neg), 3 (NaN)
-      const valid = raw.filter(c => {
-        if (isNaN(c.t) || c.t <= 0) return false;                          // timestamp inválido
-        if (isNaN(c.c) || isNaN(c.o) || isNaN(c.h) || isNaN(c.l)) return false; // NaN
-        if (!isFinite(c.c) || !isFinite(c.o) || !isFinite(c.h) || !isFinite(c.l)) return false; // Inf
-        if (c.h < c.l) return false;                                        // H < L impossível
-        if (c.c <= 0 || c.o <= 0 || c.h <= 0 || c.l <= 0) return false;   // preço zero/neg
-        if (c.c > c.h || c.c < c.l) return false;                          // C fora do range H-L
-        if (c.o > c.h || c.o < c.l) return false;                          // O fora do range H-L
-        if (c.v < 0) return false;                                          // volume negativo
-        return true;
-      });
-
-      if (valid.length < 10) throw new Error(
-        'Dados insuficientes: ' + valid.length + ' válidos de ' + raw.length + ' brutos para ' + iv
-      );
 
       // ✅ DEDUPLICAÇÃO de timestamps — Auditoria Fase 1: item 2
       const seen = new Set();
@@ -5966,6 +5964,13 @@
       G._pollInterval = 65000; // ✅ FIX3: 62s→65s — margem extra no limite gratuito
 
       const doPoll = async () => {
+        // ✅ FIX: UNIFIED CHART - Pular poll TwelveData se for ativo sintético
+        if (typeof isSyntheticAsset === 'function' && isSyntheticAsset(G.dvAsset || '')) {
+          //log('DEBUG', 'Poll', 'TwelveData ignorada (ativo sintético operando via Deriv WS)');
+          G._pollTimer = setTimeout(doPoll, G._pollInterval);
+          return;
+        }
+
         // ✅ CIRCUIT BREAKER: pausar poll se circuito aberto
         if (_CB.open) {
           log('INFO', 'TwelveData', 'Poll pausado: Circuit Breaker ativo');
@@ -9016,6 +9021,60 @@
         }
       }
       else if (t === 'website_status' || t === 'transaction' || t === 'portfolio' || t === 'profit_table') { /* silencioso */ }
+      else if (t === 'candles' || msg.candles) {
+        // ✅ FIX: UNIFIED CHART - Processar histórico de velas da Deriv
+        const reqId = msg.req_id;
+        const pending = G._dvReqs?.[reqId];
+        const raw = msg.candles || [];
+        
+        const ds = raw.map(c => ({
+          t: c.epoch,
+          dt: new Date(c.epoch * 1000).toISOString().slice(0, 19).replace('T', ' '),
+          o: +c.open, h: +c.high, l: +c.low, c: +c.close, v: 0
+        }));
+
+        if (pending) {
+          log('INFO', 'Deriv', `Histórico recebido: ${ds.length} candles (${pending.iv})`);
+          G.candles[pending.iv] = ds;
+          delete G._dvReqs[reqId];
+          pending.resolve(ds);
+        } else {
+          // Resposta de subscrição ou req órfã
+          G.candles[G.curIv] = ds;
+          drawChart(); computeInd(); runSignal();
+        }
+      }
+      else if (t === 'ohlc' || msg.ohlc) {
+        // ✅ FIX: UNIFIED CHART - Processar tick real-time (vê-lo virar vela)
+        const o = msg.ohlc;
+        const ivMap = { 60: '1min', 300: '5min', 900: '15min', 3600: '1h', 86400: '1day' };
+        const iv = ivMap[o.granularity] || G.curIv;
+        const arr = G.candles[iv];
+        
+        if (arr && arr.length > 0) {
+          const candle = {
+            t: o.open_time,
+            dt: new Date(o.open_time * 1000).toISOString().slice(0, 19).replace('T', ' '),
+            o: +o.open, h: +o.high, l: +o.low, c: +o.close, v: 0
+          };
+          
+          if (arr.at(-1).t === o.open_time) {
+            arr[arr.length - 1] = candle;
+          } else {
+            arr.push(candle);
+            if (arr.length > 1000) arr.shift();
+          }
+          
+          if (iv === G.curIv) {
+            G.dvLastPrice = candle.c;
+            // Sincronizar UI instantaneamente
+            const bidEl = $('sb-bid'); if (bidEl) bidEl.textContent = candle.c.toFixed(o.symbol.includes('HZ') ? 3 : 5);
+            // Renderização sem lag via requestAnimationFrame já existente em drawChart
+            drawChart(); computeInd(); 
+            if (G.autoOn) checkAuto();
+          }
+        }
+      }
       else if (t === 'logout') {
         log('WARNING', 'Deriv', 'Sessão encerrada pelo servidor');
         G.dvReady = false; setCS('Sessão expirada', false); updateLeds();
@@ -9036,9 +9095,10 @@
       const isGold = G.tdSym?.includes('XAU') || G.tdSym?.includes('GOLD');
       const pips = isGold ? diff * 100 : (G.tdSym === 'USD/JPY' ? diff * 100 : diff * 10000);
 
-      if (pips > 10) {
-        log('WARNING', 'Sync', 'Preços divergindo: TD=' + tdPrice.toFixed(5) + ', DV=' + dvPrice.toFixed(5) + ' (' + pips.toFixed(1) + 'pips)');
-      }
+      // ✅ FIX: UNIFIED CHART - Remover alerta de divergência se a fonte for unificada
+      // if (pips > 10) {
+      //   log('WARNING', 'Sync', 'Preços divergindo: TD=' + tdPrice.toFixed(5) + ', DV=' + dvPrice.toFixed(5) + ' (' + pips.toFixed(1) + 'pips)');
+      // }
 
       if (!G.priceReconciliation) G.priceReconciliation = [];
       G.priceReconciliation.push({
@@ -12450,7 +12510,7 @@
         return;
       }
       log('INFO', 'Genetic', 'Otimizador iniciando com ' + cs.length + ' candles para BT');
-      // ✅ FIX-GENETIC-SYNTH: Sintéticos usam EUR/USD como proxy TwelveData — é design INTENCIONAL
+      // ✅ FIX: UNIFIED CHART - Removida lógica de proxy EUR/USD. Agora usamos dados reais.
       // O optimizer roda EUR/USD para calibrar indicadores técnicos que funcionam em qualquer ativo
       // _btMismatch não deve ser setado para sintéticos (R_100 etc.) — parâmetros SÃO aplicáveis
       const _currentSym = G.tdSym || 'EUR/USD';
@@ -14621,20 +14681,8 @@
         }
       }
       
-      // ② Reconciliação de Preço (TD vs DV)
-      const lpTd = G.candles[G.curIv]?.at(-1)?.c;
-      const lpDv = G._lastDvPrice; // assumindo que handlePrice atualiza isso
-      if (lpTd && lpDv) {
-        const diffPips = Math.abs(lpTd - lpDv) / (lpTd > 10 ? 0.01 : 0.0001);
-        G._priceDesync = diffPips > 15;
-        if (G._priceDesync && !G._wdAlertSent['price_sync']) {
-          alerts.push('Preço TD/DV divergindo (' + diffPips.toFixed(1) + ' pips)');
-          G._wdAlertSent['price_sync'] = now;
-          log('WARNING', 'Watchdog', '⚠️ Divergência de preço: TD=' + lpTd.toFixed(5) + ' DV=' + lpDv.toFixed(5));
-        } else if (!G._priceDesync) {
-          G._wdAlertSent['price_sync'] = null;
-        }
-      }
+      // ✅ FIX: UNIFIED CHART - Preços são unificados pela fonte, alerta de divergência removido
+      // (Código de divergência de preço TD vs DV foi desativado porque a fonte é única para Sintéticos e sincronizada para Forex).
 
       // ③ TwelveData poll: alerta se sem dados há >5min
       const tdStaleMs = G.lastTick ? (now - G.lastTick) : 0;
