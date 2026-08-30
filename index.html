@@ -3182,7 +3182,7 @@
           <div class="sb-hdr">TWELVEDATA — API</div>
           <div class="irow">
             <div class="lbl">API KEY <a href="https://twelvedata.com/apikey" target="_blank">↗ Obter</a></div>
-            <input class="inp" id="td-key" type="password" value="35378f092ee740fbb0d9ea8e30814ebd" />
+            <input class="inp" id="td-key" type="password" placeholder="Cole sua API key TwelveData" />
           </div>
           <div id="td-rl-countdown" style="font-size:9px;color:var(--yellow);padding:2px 0;min-height:14px"></div>
         </div>
@@ -4246,11 +4246,11 @@
             
             <div class="irow">
               <div class="lbl">Supabase URL</div>
-              <input class="inp" id="sb-url" value="https://ahbjcnkfsgspjouogtox.supabase.co" type="text" style="font-size:9px">
+              <input class="inp" id="sb-url" placeholder="https://seu-projeto.supabase.co" type="text" style="font-size:9px">
             </div>
             <div class="irow">
               <div class="lbl">Supabase Key</div>
-              <input class="inp" id="sb-key" value="sb_publishable_IEAS6Q2LnslDiZo-8ZyV5w_fbXz0d2o" type="password" style="font-size:9px">
+              <input class="inp" id="sb-key" placeholder="Supabase publishable key" type="password" style="font-size:9px">
             </div>
             
             <div style="display:flex;gap:5px;margin-top:8px">
@@ -4901,7 +4901,7 @@
     // ── GLOBAL STATE ────────────────────────────────────────────────────
     const G = {
       // TwelveData
-      tdKey: '35378f092ee740fbb0d9ea8e30814ebd',
+      tdKey: '',
       tdSym: 'EUR/USD', tdIv: '1min', tdOn: false,
       // ✅ Item 15: Chart zoom/scroll state
       chartZoom: 110,       // number of candles visible (default 110)
@@ -4913,8 +4913,8 @@
       sbClient: null,
       sbConnected: false,
       sbConfig: { 
-        url: 'https://ahbjcnkfsgspjouogtox.supabase.co', 
-        key: 'sb_publishable_IEAS6Q2LnslDiZo-8ZyV5w_fbXz0d2o' 
+        url: '', 
+        key: '' 
       },
       
       candles: { '1min': [], '5min': [], '15min': [], '1h': [] },
@@ -8394,11 +8394,11 @@
         // Base Kelly bruto → fracionar por 0.2 → máx 1% → proteção de DD
         // ✅ V23: KELLY_FRACTION=1.0 — fração já aplicada em calcKellyV21 (evita double-discount)
         const KELLY_FRACTION = 1.0;
-        const MAX_RISK_PCT = 0.10; // máximo 10% do saldo por trade (proteção hard)
+        const MAX_RISK_PCT = 0.02; // máximo 2% do saldo por trade (proteção hard conservadora)
         const kellyFrac = kC * KELLY_FRACTION;
-        // Mínimo: 0.35 (operacional) | Máximo: 10% do saldo
+        // Mínimo: 0.35 (operacional) | Máximo: 2% do saldo
         let s = Math.max(0.35, b * kellyFrac);
-        s = Math.min(s, b * MAX_RISK_PCT); // hard cap: 10% do saldo
+        s = Math.min(s, b * MAX_RISK_PCT); // hard cap: 2% do saldo
         s = Math.min(s, b * 0.12); // cap secundário: até 12% em condições ideais
 
         // Loss streak reduction: gentler decay — 1=90%, 2=81%, 3=73%, 4+=50%
@@ -11635,17 +11635,16 @@
       if (Object.keys(sessions).length === 0) return true;
 
       const now = new Date();
-      // ✅ FIX-DST: timezone Brasil com horário de verão (outubro-fevereiro = UTC-2; resto = UTC-3)
-      // Horário de verão brasileiro: último domingo de outubro → último domingo de fevereiro
-      const utcH = now.getUTCHours();
-      const utcM = now.getUTCMinutes();
-      const _month = now.getUTCMonth() + 1; // 1-12
-      // Aproximação estável: out(10), nov(11), dez(12) = mês>=10 OU jan(1), fev(2) = mês<=2
-      // Margem conservadora: não ajustar nas bordas (última semana de out e fev seria impreciso)
-      const _isDSTBrazil = (_month >= 10 || _month <= 2); // horário de verão ativo
-      const _brtOffset = _isDSTBrazil ? -2 : -3;         // UTC-2 (DST) ou UTC-3 (padrão)
-      const brtH = ((utcH + _brtOffset + 24) % 24);
-      const brtMinutes = brtH * 60 + utcM;
+      // Brasil não usa horário de verão nacional desde 2019. Usar America/Sao_Paulo
+      // evita deslocar sessões FIMATHE em outubro-fevereiro.
+      const brParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'America/Sao_Paulo',
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+      }).formatToParts(now).reduce((acc, part) => { acc[part.type] = part.value; return acc; }, {});
+      const brtH = parseInt(brParts.hour || '0', 10) % 24;
+      const brtMinutes = brtH * 60 + parseInt(brParts.minute || '0', 10);
 
       const parseTime = (t) => {
         const [h, m] = t.split(':').map(Number);
@@ -11946,10 +11945,13 @@
         const cfg = G.RC?.fimathe;
         if (!cfg?.sessions) return '';
         const now = new Date();
-        const utcH = now.getUTCHours(), utcM = now.getUTCMinutes();
-        const _month = now.getUTCMonth() + 1;
-        const _brtOffset = (_month >= 10 || _month <= 2) ? -2 : -3;
-        const brtMin = (((utcH + _brtOffset + 24) % 24)) * 60 + utcM;
+        const brParts = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Sao_Paulo',
+          hour12: false,
+          hour: '2-digit',
+          minute: '2-digit',
+        }).formatToParts(now).reduce((acc, part) => { acc[part.type] = part.value; return acc; }, {});
+        const brtMin = (parseInt(brParts.hour || '0', 10) % 24) * 60 + parseInt(brParts.minute || '0', 10);
         const parseT = t => { const [h, m] = t.split(':').map(Number); return h * 60 + (m || 0); };
         let nextMins = null;
         let nextLabel = '';
@@ -16805,8 +16807,8 @@
     // ════════════════════════════════════════════════════════════════
     // ── Agent Lightning / Supabase config (compartilhado pelo Supervisor e Cloud) ──
     const CLOUD_CONFIG = {
-      supabaseUrl: 'https://ahbjcnkfsgspjouogtox.supabase.co',
-      supabaseKey: 'sb_publishable_IEAS6Q2LnslDiZo-8ZyV5w_fbXz0d2o',
+      supabaseUrl: '',
+      supabaseKey: '',
       agentLightningUrl: 'http://localhost:8000', // LightningStore backend URL
     };
 
